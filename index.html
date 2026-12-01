@@ -620,6 +620,23 @@ body { letter-spacing: -.01em; -webkit-font-smoothing: antialiased; }
 
 .mode-list .fnote-card { margin: 0; font-size: .9rem; color: var(--muted); }
 @media (max-width: 760px) { .detail { top: auto; bottom: 12px; } }
+
+/* ---------- 카카오맵 (kakao.html) ---------- */
+#kmap { position: absolute; inset: 0; z-index: 0; }
+.kakao-on #map { opacity: 0; pointer-events: none; }
+.kakao-on .attr { display: none; }
+.kpin { position: relative; width: 26px; height: 26px; padding: 0; border: 0; background: none; cursor: pointer; display: block; }
+.kpin-num { position: absolute; inset: 0; display: grid; place-items: center; border-radius: 50%; background: var(--tactile); color: #fff; border: 2.2px solid #fff; font: 700 12px/1 inherit; box-shadow: 0 1px 4px rgba(0,0,0,.35); }
+.kpin.match .kpin-num { background: var(--hl); }
+.kpin.faded .kpin-num { background: color-mix(in srgb, var(--muted) 22%, var(--surface)); color: var(--muted); border-color: color-mix(in srgb, var(--muted) 45%, var(--surface)); box-shadow: none; }
+.kpin.is-selected .kpin-num { background: var(--brand); border: 3px solid var(--accent); transform: scale(1.15); }
+.kpin-label { position: absolute; left: 30px; top: 50%; transform: translateY(-50%); white-space: nowrap; font: 700 12px/1.2 inherit; color: #141a2e; background: rgba(255,255,255,.92); padding: 2px 6px; border-radius: 6px; box-shadow: 0 1px 3px rgba(0,0,0,.2); display: none; }
+.kpin.show-name .kpin-label { display: block; }
+.kpin.faded .kpin-label { display: none; }
+.kpin:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; border-radius: 50%; }
+.kmark { position: relative; display: flex; flex-direction: column; align-items: center; }
+.kmark b { background: var(--c); color: #fff; font: 700 12px/1 inherit; padding: 5px 9px; border-radius: 12px; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+.kmark i { width: 12px; height: 12px; margin-top: 3px; border-radius: 50%; background: #fff; border: 3px solid var(--c); }
 </style>
 </head>
 <body>
@@ -1518,6 +1535,153 @@ try { if (localStorage.getItem('bfree-large') === '1') setLarge(true); } catch (
 
 vb = fitAspect(VIEWS.jg);
 render();
+
+/* ==========================================================================
+   카카오맵 연결 (kakao.html 전용)
+   - 지도 화면만 카카오맵으로 바꾸고, 목록·필터·검색·상세·길찾기는 기존 코드를 그대로 쓴다.
+   - 카카오맵을 불러오지 못하면 기존 SVG 지도가 그대로 보인다.
+   ========================================================================== */
+(function () {
+  const KAKAO_JS_KEY = '94ee8089ad7f4f318a1a5bf5eba3b404';
+  const P = G.proj;
+  const xy2ll = (x, y) => ({ lat: P.cy - y / P.K, lng: P.cx + x / (P.cos * P.K) });
+  // SVG 경로 문자열(M x,y L x,y ... Z) → 고리 목록
+  const rings = (d) => (d.match(/M[^M]*/g) || []).map((part) =>
+    (part.match(/-?[\d.]+,-?[\d.]+/g) || []).map((p) => p.split(',').map(Number)));
+  const inRing = (x, y, r) => {
+    let c = false;
+    for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+      const [xi, yi] = r[i], [xj, yj] = r[j];
+      if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c;
+    }
+    return c;
+  };
+  const inPath = (x, y, rs) => rs.reduce((c, r) => (inRing(x, y, r) ? !c : c), false);
+
+  function boot() {
+    const s = document.createElement('script');
+    s.src = `https://dapi.kakao.com/v2/maps/sdk.js?appkey=${KAKAO_JS_KEY}&autoload=false`;
+    s.onload = () => { try { kakao.maps.load(init); } catch (e) { console.warn('카카오맵 초기화 실패', e); } };
+    s.onerror = () => console.warn('카카오맵 SDK를 불러오지 못해 기본 지도를 사용합니다.');
+    document.head.appendChild(s);
+  }
+
+  function init() {
+    const K = kakao.maps;
+    const wrap = svg.parentElement;
+    const box = document.createElement('div');
+    box.id = 'kmap';
+    wrap.insertBefore(box, wrap.firstChild);
+    const c0 = xy2ll(VIEWS.jg.x + VIEWS.jg.w / 2, VIEWS.jg.y + VIEWS.jg.h / 2);
+    const map = new K.Map(box, { center: new K.LatLng(c0.lat, c0.lng), level: 6 });
+    map.setMaxLevel(13);
+    wrap.classList.add('kakao-on');
+    window.KMAP = map;
+
+    const LL = (x, y) => { const p = xy2ll(x, y); return new K.LatLng(p.lat, p.lng); };
+    const fit = (v) => {
+      if (!box.clientWidth) return;
+      const b = new K.LatLngBounds();
+      b.extend(LL(v.x, v.y + v.h)); b.extend(LL(v.x + v.w, v.y));
+      map.setBounds(b, 0, 0, 0, 0);
+    };
+
+    // ----- 중구 경계: 바깥은 살짝 어둡게, 안쪽은 분홍 -----
+    const jgRings = rings(G.jg);
+    const jgPaths = jgRings.map((r) => r.map(([x, y]) => LL(x, y)));
+    const world = [new K.LatLng(43.5, 120), new K.LatLng(43.5, 134), new K.LatLng(31.5, 134), new K.LatLng(31.5, 120)];
+    new K.Polygon({ map, path: [world, ...jgPaths], strokeWeight: 0, fillColor: '#141a2e', fillOpacity: 0.08 });
+    new K.Polygon({ map, path: jgPaths, strokeWeight: 3, strokeColor: '#e2468f', strokeOpacity: 0.9, fillColor: '#ec4899', fillOpacity: 0.07 });
+
+    // ----- 시설 핀 -----
+    const kp = new Map();
+    FAC.forEach((f) => {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'kpin';
+      el.setAttribute('aria-label', `${f.name}, 편의시설 ${f.features.length}개. 상세 보기`);
+      el.innerHTML = `<span class="kpin-num">${f.features.length}</span><span class="kpin-label">${esc(f.name)}</span>`;
+      el.addEventListener('click', (e) => { e.stopPropagation(); select(f.id, true); });
+      const ov = new K.CustomOverlay({ map, position: new K.LatLng(f.lat, f.lng), content: el, xAnchor: 0.5, yAnchor: 0.5, zIndex: 3, clickable: true });
+      kp.set(f.id, { el, ov, f });
+    });
+    const syncPins = () => {
+      const lv = map.getLevel();
+      kp.forEach(({ el, ov, f }, id) => {
+        const g = pins.get(id);
+        ['faded', 'match', 'is-selected'].forEach((c) => el.classList.toggle(c, g.classList.contains(c)));
+        el.classList.toggle('show-name', (lv <= 4 && f.category !== '지하철역') || id === selectedId);
+        ov.setZIndex(id === selectedId ? 6 : g.classList.contains('match') ? 5 : g.classList.contains('faded') ? 2 : 3);
+      });
+    };
+    K.event.addListener(map, 'zoom_changed', syncPins);
+
+    // ----- 경로 -----
+    let routeObjs = [];
+    const clearK = () => { routeObjs.forEach((o) => o.setMap(null)); routeObjs = []; };
+    const mark = (ll, text, color) => {
+      const el = document.createElement('div');
+      el.className = 'kmark';
+      el.style.setProperty('--c', color);
+      el.innerHTML = `<b>${text}</b><i></i>`;
+      return new K.CustomOverlay({ map, position: ll, content: el, xAnchor: 0.5, yAnchor: 1, zIndex: 7 });
+    };
+
+    // ----- 기존 함수에 카카오맵 동작 덧붙이기 -----
+    const _animateTo = animateTo;
+    animateTo = function (target) { _animateTo(target); fit(fitAspect(target)); };
+    const _render = render;
+    render = function () { _render.apply(this, arguments); syncPins(); };
+    const _select = select;
+    select = function () { _select.apply(this, arguments); syncPins(); };
+    const _setView = setView;
+    setView = function (m) {
+      _setView(m);
+      if (m !== 'list') setTimeout(() => { map.relayout(); fit(vb); }, 0);
+    };
+    const _clearRoute = clearRoute;
+    clearRoute = function () { _clearRoute(); clearK(); };
+    const _drawRoute = drawRoute;
+    drawRoute = function (coords, mode, est) {
+      _drawRoute(coords, mode, est); // 기존 지도에도 그리고, 화면 맞춤(animateTo)도 여기서 일어남
+      clearK();
+      const path = coords.map(([lng, lat]) => new K.LatLng(lat, lng));
+      const color = mode === 'car' ? '#1f9d55' : '#2f6fed';
+      routeObjs.push(new K.Polyline({ map, path, strokeWeight: 10, strokeColor: '#ffffff', strokeOpacity: 0.9, zIndex: 3 }));
+      routeObjs.push(new K.Polyline({ map, path, strokeWeight: 6, strokeColor: color, strokeOpacity: 0.95, strokeStyle: est ? 'shortdash' : 'solid', zIndex: 4 }));
+      routeObjs.push(mark(path[0], '출발', '#2f6fed'));
+      routeObjs.push(mark(path[path.length - 1], '도착', '#e5483b'));
+      const b = new K.LatLngBounds(); path.forEach((p) => b.extend(p));
+      setTimeout(() => map.setBounds(b, 60, 60, 60, 60), 0);
+    };
+
+    // 확대·축소 버튼
+    $('zoomIn').onclick = () => map.setLevel(map.getLevel() - 1, { animate: true });
+    $('zoomOut').onclick = () => map.setLevel(map.getLevel() + 1, { animate: true });
+
+    // 서비스 지역 밖을 누르면 '준비 중' 안내
+    const guRings = G.gu.map((g) => ({ name: '서울 ' + g.name, rs: rings(g.d) }));
+    const muniRings = (G.muni || []).map((m) => ({ name: m.full || m.name, rs: rings(m.d) }));
+    const provRings = (G.prov || []).map((p) => ({ name: p.name, rs: rings(p.d) }));
+    K.event.addListener(map, 'click', (e) => {
+      const ll = e.latLng;
+      const x = (ll.getLng() - P.cx) * P.cos * P.K, y = -(ll.getLat() - P.cy) * P.K;
+      if (inPath(x, y, jgRings)) { hideSoon(); return; }
+      const hit = guRings.find((r) => inPath(x, y, r.rs)) || muniRings.find((r) => inPath(x, y, r.rs)) || provRings.find((r) => inPath(x, y, r.rs));
+      const r = wrap.getBoundingClientRect();
+      showSoon(hit ? hit.name : '이 지역', r.left + e.point.x, r.top + e.point.y);
+    });
+
+    // 크기가 바뀌면 다시 맞춤
+    new ResizeObserver(() => map.relayout()).observe(box);
+
+    // 지금 화면 상태 그대로 시작
+    if (viewMode !== 'list') { map.relayout(); fit(vb); } else fit(VIEWS.jg);
+    syncPins();
+  }
+
+  boot();
+})();
 </script>
 </body>
 </html>
